@@ -1,9 +1,20 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING, Any, Generator, Literal, Union, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Coroutine,
+    Generator,
+    Literal,
+    Protocol,
+    TypeVar,
+    overload,
+)
 
 import asyncio
 import datetime
 import secrets
+import dataclasses
 
 import aiohttp
 
@@ -11,30 +22,14 @@ import discord
 from discord.ext import commands
 
 if TYPE_CHECKING:
-    from typing import TypedDict
-    from typing_extensions import TypeAlias, Self, Unpack
+    from typing_extensions import TypeAlias, Self, TypeVar
 
-    class _FieldKwargs(TypedDict, total=False):
-        name: str
-        value: str
-        button: discord.ui.Button[Any] | None
-        thumbnail: ValidMediaType | None
-        images: list[ValidMediaType] | None
-        add_separator: bool
-        separator_visible: bool
-        separator_spacing: discord.SeparatorSpacing
+    ViewT = TypeVar("ViewT", bound=discord.ui.LayoutView, default=discord.ui.LayoutView)
 
 
 ValidMediaType: TypeAlias = (
-    str
-    | "Media"
-    | discord.MediaGalleryItem
-    | discord.UnfurledMediaItem
-    | discord.ui.Thumbnail[Any]
-    | discord.Asset
-    | discord.File
+    "str | Media | discord.MediaGalleryItem | discord.UnfurledMediaItem | discord.ui.Thumbnail[Any] | discord.Asset | discord.File"
 )
-
 
 _CANNOT_USE_BOTH_BUTTON_AND_IMAGES = (
     "Cannot set both `button` or `thumbnail` and `images`. Use one or the other."
@@ -44,59 +39,213 @@ _CANNOT_USE_BOTH_IMAGE_AND_IMAGES = (
 )
 
 
+class UploadCallable(Protocol):
+    def __call__(
+        self,
+        author_footer: AuthorFooter,
+        upload_to: discord.Client | commands.Bot | discord.Guild,
+        name: str,
+        image: bytes,
+    ) -> Coroutine[Any, Any, discord.Emoji]: ...
+
+
+class DeleteCallable(Protocol):
+    def __call__(
+        self,
+        author_footer: AuthorFooter,
+        upload_to: discord.Client | commands.Bot | discord.Guild,
+        name: str,
+        emoji: discord.Emoji,
+    ) -> Coroutine[Any, Any, Any]: ...
+
+
+class GetEmojiCallable(Protocol):
+    def __call__(
+        self,
+        icon: Media,
+    ) -> (
+        Coroutine[Any, Any, str | discord.Emoji | discord.PartialEmoji]
+        | str
+        | discord.Emoji
+        | discord.PartialEmoji
+    ): ...
+
+
+@dataclasses.dataclass(kw_only=True)
+class IconOptions:
+    enabled: bool = True
+    timestamp_prefix: str = " | "
+    upload_to: discord.Client | commands.Bot | discord.Guild | None = None
+    delete_after: float | int | None = 10.0
+    emoji_name: str | None = None
+    emoji_name_length: int = 8
+    emoji_name_prefix: str = "embed_icon_"
+    emoji_name_suffix: str = ""
+    session: aiohttp.ClientSession | None = None
+    get_emoji_callable: GetEmojiCallable | None = None
+    get_name_callable: Callable[[Media], Coroutine[Any, Any, str] | str] | None = None
+    upload_callable: UploadCallable | None = None
+    delete_callable: DeleteCallable | None = None
+
+    async def get_session(self) -> aiohttp.ClientSession:
+        if self.session:
+            return self.session
+
+        self.session = aiohttp.ClientSession()
+        return self.session
+
+    def __schedule_emoji_deletion(
+        self,
+        *,
+        delete_after: float | int,
+        author_footer: AuthorFooter,
+        emoji: discord.Emoji,
+    ) -> None:
+        async def delete_emoji():
+            await asyncio.sleep(delete_after)
+            try:
+                await self.delete(author_footer, emoji)
+            except Exception:
+                pass
+
+        asyncio.create_task(delete_emoji())
+
+    async def __get_emoji_name(self, icon: Media) -> str:
+        if self.get_name_callable:
+            return await discord.utils.maybe_coroutine(self.get_name_callable, icon)
+
+        return (
+            self.emoji_name
+            or f"{self.emoji_name_prefix}{secrets.token_hex(self.emoji_name_length)}{self.emoji_name_suffix}"
+        )
+
+    async def upload(
+        self,
+        object: AuthorFooter,
+        icon: Media,
+    ) -> discord.Emoji | discord.PartialEmoji | str | None:
+        if not self.enabled or not self.upload_to:
+            return None
+
+        if self.get_emoji_callable:
+            return await discord.utils.maybe_coroutine(self.get_emoji_callable, icon)
+
+        session = await self.get_session()
+        name = await self.__get_emoji_name(icon)
+
+        async with session.get(icon.url) as resp:
+            resp.raise_for_status()
+
+            image = await resp.read()
+
+            if self.upload_callable:
+                emoji = await self.upload_callable(
+                    author_footer=object,
+                    upload_to=self.upload_to,
+                    name=name,
+                    image=image,
+                )
+            else:
+                meth = (
+                    self.upload_to.create_custom_emoji
+                    if isinstance(self.upload_to, discord.Guild)
+                    else self.upload_to.create_application_emoji
+                )
+                emoji = await meth(name=name, image=image)
+
+        if self.delete_after and self.delete_after > 0:
+            self.__schedule_emoji_deletion(
+                delete_after=self.delete_after,
+                author_footer=object,
+                emoji=emoji,
+            )
+
+        return emoji
+
+    async def delete(
+        self,
+        object: AuthorFooter,
+        emoji: discord.Emoji,
+    ) -> None:
+        if not self.enabled or not self.upload_to:
+            return None
+
+        if self.delete_callable:
+            return await self.delete_callable(
+                author_footer=object,
+                upload_to=self.upload_to,
+                name=emoji.name,
+                emoji=emoji,
+            )
+
+        await emoji.delete()
+
+
 class AuthorFooter:
     def __init__(
         self,
         *,
         text: str,
         icon: ValidMediaType | None = None,
+        timestamp_prefix: str | None = None,
     ) -> None:
         self.text: str = text
-        self.icon: Media | None = Media.to_self(icon)
 
-    async def __icon_as_emoji(
-        self, client: discord.Client | commands.Bot
-    ) -> str | None:
-        if not self.icon:
-            return None
+        self.icon: Media | str | None = None
+        if isinstance(icon, str) and not icon.startswith("https://"):
+            self.icon = icon
+        else:
+            self.icon = Media.to_self(icon)
 
-        def schedule_emoji_deletion(emoji: discord.Emoji) -> None:
-            async def delete_emoji():
-                await asyncio.sleep(10)
-                await emoji.delete()
+        self.timestamp_prefix: str | None = timestamp_prefix
 
-            asyncio.create_task(delete_emoji())
+        self.__loaded_icon: str | discord.Emoji | discord.PartialEmoji | None = None
 
-        unique_name = f"embed_icon_{secrets.token_hex(4)}"
+    async def _load_icon(self, options: IconOptions) -> None:
+        if self.__loaded_icon or not self.icon:
+            return
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(self.icon.url) as resp:
-                if resp.status == 200:
-                    emoji = await client.create_application_emoji(
-                        name=unique_name, image=await resp.read()
-                    )
-                    schedule_emoji_deletion(emoji)
-                    return str(emoji)
-        return None
+        if isinstance(self.icon, str):
+            self.__loaded_icon = self.icon
+            return
+
+        emoji = await options.upload(self, self.icon)
+        if emoji:
+            self.__loaded_icon = emoji
 
     async def to_item(
         self,
-        client: discord.Client | commands.Bot | None = None,
+        options: IconOptions,
         *,
         timestamp: str | None = None,
     ) -> discord.ui.TextDisplay[Any]:
-        if not client:
-            return discord.ui.TextDisplay(f"-# {self.text}")
+        base = self.text
 
-        icon = await self.__icon_as_emoji(client)
-        icon = f"{icon} " if icon else ""
-        final = f"-# {icon}{self.text}"
+        if self.icon and not self.__loaded_icon:
+            await self._load_icon(options)
+
+        if self.__loaded_icon:
+            base = f"{self.__loaded_icon} {base}"
+
         if timestamp:
-            final += f" | {timestamp}"
-        return discord.ui.TextDisplay(final)
+            base += f"{self.timestamp_prefix or options.timestamp_prefix}{timestamp}"
+
+        return discord.ui.TextDisplay(f"-# {base}")
 
 
 class Media:
+    """Represents a media item such as an image or thumbnail.
+
+    Parameters
+    ----------
+    url: :class:`str`
+        The URL of the media.
+    description: :class:`str` | None
+        The description of the media.
+    spoiler: :class:`bool`
+        Whether the media is a spoiler.
+    """
+
     def __init__(
         self,
         *,
@@ -107,6 +256,22 @@ class Media:
         self.url: str = url
         self.description: str | None = description
         self.spoiler: bool = spoiler
+
+    def __eq__(self, other: Media | str) -> bool:
+        if isinstance(other, str):
+            return self.url == other
+
+        if not isinstance(other, Media):
+            return False
+
+        return (
+            self.url == other.url
+            and self.description == other.description
+            and self.spoiler == other.spoiler
+        )
+
+    def __ne__(self, other: Media) -> bool:
+        return not self.__eq__(other)
 
     @overload
     def to_item(
@@ -121,6 +286,21 @@ class Media:
     def to_item(
         self, *, title: str | None = None, description: str | None = None
     ) -> discord.ui.MediaGallery[Any] | discord.ui.Section[Any]:
+        """Converts the media to a :class:`discord.ui` item.
+
+        Parameters
+        ----------
+        title: :class:`str` | None
+            An optional title if used as a thumbnail.
+        description: :class:`str` | None
+            An optional description if used as a thumbnail.
+
+        Returns
+        -------
+        :class:`discord.ui.MediaGallery[Any]` | :class:`discord.ui.Section[Any]`
+            A MediaGallery if no title or description is provided, otherwise a Section with a Thumbnail accessory
+            and the title and/or description as TextDisplay components.
+        """
         if not any([title, description]):
             return self.images_as_gallery([self])
 
@@ -138,6 +318,33 @@ class Media:
 
     @staticmethod
     def images_as_gallery(images: list[Media]) -> discord.ui.MediaGallery[Any]:
+        """Converts a list of media items to a :class:`discord.ui.MediaGallery`.
+
+        This is the equivalent of:
+
+        .. code-block:: python
+
+            gallery = discord.ui.MediaGallery()
+            for media in images:
+                gallery.add_item(
+                    discord.MediaGalleryItem(
+                        media=media.url,
+                        description=media.description,
+                        spoiler=media.spoiler,
+                    )
+                )
+            return gallery
+
+        Parameters
+        ----------
+        images: list[:class:`Media`]
+            The list of media items to convert.
+
+        Returns
+        -------
+        :class:`discord.ui.MediaGallery`
+            The media gallery.
+        """
         return discord.ui.MediaGallery(
             *[
                 discord.MediaGalleryItem(
@@ -174,6 +381,22 @@ class Media:
         description: str | None = None,
         spoiler: bool = False,
     ) -> Self | None:
+        """Converts various media types to a :class:`Media` instance.
+
+        Parameters
+        ----------
+        media: str | Media | discord.MediaGalleryItem | discord.UnfurledMediaItem | discord.ui.Thumbnail[Any] | discord.Asset | discord.File | None
+            The media to convert. If `None`, returns `None`.
+        description: :class:`str` | None
+            The description of the media.
+        spoiler: :class:`bool`
+            Whether the media is a spoiler.
+
+        Returns
+        -------
+        :class:`Media` | None
+            The converted media instance.
+        """
         if media is None:
             return None
 
@@ -205,6 +428,28 @@ class Media:
 
 
 class Field:
+    """A field to be used in a :class:`ContainerEmbed`.
+
+    Parameters
+    ----------
+    name: :class:`str`
+        The name of the field. This is prefixed with `### ` to mimic embed field name style as a bold header.
+    value: :class:`str`
+        The value of the field.
+    button: :class:`discord.ui.Button` | None
+        An optional button to display on the left side of the field. This cannot be used with `images` or `thumbnail`.
+    thumbnail: str | Media | discord.MediaGalleryItem | discord.UnfurledMediaItem | discord.ui.Thumbnail[Any] | discord.Asset | discord.File | None
+        An optional thumbnail to display on the right side of the field. This cannot be used with `button` or `images`.
+    images: list[str | Media | discord.MediaGalleryItem | discord.UnfurledMediaItem | discord.ui.Thumbnail[Any] | discord.Asset | discord.File] | None
+        A list of images to display in a gallery below the field value. This cannot be used with `button` or `thumbnail`.
+    add_separator: :class:`bool`
+        Whether to add a separator below the field. This is `True` by default.
+    separator_visible: :class:`bool`
+        Whether the separator is visible. This is `True` by default.
+    separator_spacing: :class:`discord.SeparatorSpacing`
+        The spacing of the separator. This is `discord.SeparatorSpacing.small` by default.
+    """
+
     @overload
     def __init__(
         self,
@@ -304,51 +549,86 @@ class Field:
             [Media.to_self(image) for image in images] if images else []
         )
 
-    def edit(self, **attrs: Unpack[_FieldKwargs]) -> Self:
-        for key, value in attrs.items():
-            if key not in self.__slots__:
-                raise AttributeError(f"Field has no attribute '{key}'")
+    def edit(
+        self,
+        *,
+        name: str = discord.utils.MISSING,
+        value: str = discord.utils.MISSING,
+        add_separator: bool = discord.utils.MISSING,
+        separator_visible: bool = discord.utils.MISSING,
+        separator_spacing: discord.SeparatorSpacing = discord.utils.MISSING,
+        button: discord.ui.Button[Any] | None = discord.utils.MISSING,
+        thumbnail: ValidMediaType | None = discord.utils.MISSING,
+        images: list[ValidMediaType] | None = discord.utils.MISSING,
+    ) -> Self:
+        """Edits the field with the provided attributes."""
 
-            if key in ("button", "thumbnail", "images"):
-                if any(
-                    [
-                        (key in ("button", "thumbnail") and self.images),
-                        (key == "images" and any([self.button, self.thumbnail])),
-                    ]
-                ):
-                    raise ValueError(_CANNOT_USE_BOTH_BUTTON_AND_IMAGES)
+        if name is not discord.utils.MISSING:
+            self.name = str(name)
+        if value is not discord.utils.MISSING:
+            self.value = str(value)
+        if add_separator is not discord.utils.MISSING:
+            if not isinstance(add_separator, bool):
+                raise TypeError("add_separator must be a boolean")
 
-                if key == "button":
-                    if value is not None and not isinstance(value, discord.ui.Button):
-                        raise TypeError("button must be a discord.ui.Button or None")
+            self.add_separator = add_separator
+        if separator_visible is not discord.utils.MISSING:
+            if not isinstance(separator_visible, bool):
+                raise TypeError("separator_visible must be a boolean")
 
-                if key == "thumbnail":
-                    value = Media.to_self(value)  # type: ignore
+            self.separator_visible = separator_visible
+        if separator_spacing is not discord.utils.MISSING:
+            if not isinstance(separator_spacing, discord.SeparatorSpacing):
+                raise TypeError("separator_spacing must be a SeparatorSpacing")
 
-                if key == "images":
-                    if value is None:
-                        value = []
-                    elif not isinstance(value, list):
-                        raise TypeError("images must be a list or None")
+            self.separator_spacing = separator_spacing
+        if images is not discord.utils.MISSING:
+            if any([self.button, self.thumbnail]):
+                raise ValueError(_CANNOT_USE_BOTH_BUTTON_AND_IMAGES)
 
-                    value = [Media.to_self(item) for item in value]
-            elif key in ("add_separator", "separator_visible"):
-                if not isinstance(value, bool):
-                    raise TypeError(f"{key} must be a bool")
-
-            elif key == "separator_spacing":
-                if not isinstance(value, discord.SeparatorSpacing):
-                    raise TypeError(
-                        "separator_spacing must be a discord.SeparatorSpacing"
-                    )
+            if not images:
+                self.images = []
             else:
-                value = str(value)
+                if not isinstance(images, list):
+                    raise TypeError("images must be a list of valid media types")
 
-            setattr(self, key, value)
+                self.images = [Media.to_self(image) for image in images]
+        if thumbnail is not discord.utils.MISSING:
+            if any([self.button, self.images]):
+                raise ValueError(_CANNOT_USE_BOTH_BUTTON_AND_IMAGES)
+
+            self.thumbnail = Media.to_self(thumbnail)
+        if button is not discord.utils.MISSING:
+            if any([self.thumbnail, self.images]):
+                raise ValueError(_CANNOT_USE_BOTH_BUTTON_AND_IMAGES)
+
+            if not isinstance(button, discord.ui.Button):
+                raise TypeError("button must be a discord.ui.Button")
+
+            self.button = button
 
         return self
 
-    def set_button(self, button: discord.ui.Button[Any]) -> Self:
+    def set_button(self, button: discord.ui.Button[Any], /) -> Self:
+        """Sets the button for the field.
+
+        Parameters
+        ----------
+        button: :class:`discord.ui.Button`
+            The button to set.
+
+        Returns
+        -------
+        :class:`Field`
+            The field instance.
+
+        Raises
+        ------
+        ValueError
+            If the field already has a thumbnail or images set.
+        TypeError
+            If the button is not a :class:`discord.ui.Button`.
+        """
         if any([self.thumbnail, self.images]):
             raise ValueError(_CANNOT_USE_BOTH_BUTTON_AND_IMAGES)
 
@@ -356,13 +636,51 @@ class Field:
         return self
 
     def set_thumbnail(self, thumbnail: ValidMediaType) -> Self:
+        """Sets the thumbnail for the field.
+
+        Parameters
+        ----------
+        thumbnail: :class:`ValidMedia
+            The thumbnail to set.
+
+        Returns
+        -------
+        :class:`Field`
+            The field instance.
+
+        Raises
+        ------
+        ValueError
+            If the field already has a button or images set.
+        TypeError
+            If the thumbnail is not a valid media type.
+        """
         if any([self.button, self.images]):
             raise ValueError(_CANNOT_USE_BOTH_BUTTON_AND_IMAGES)
 
         self.thumbnail = Media.to_self(thumbnail)
         return self
 
-    def add_image(self, image: ValidMediaType) -> Self:
+    def add_image(self, image: ValidMediaType, /) -> Self:
+        """Adds an image to the field.
+
+        Parameters
+        ----------
+        image: str | Media | discord.MediaGalleryItem | discord.UnfurledMediaItem | discord.ui.Thumbnail[Any] | discord.Asset | discord.File
+            The image to add.
+
+        Returns
+        -------
+        :class:`Field`
+            The field instance.
+
+        Raises
+        ------
+        ValueError
+            If the field already has a button or thumbnail set.
+        TypeError
+            If the image is not a valid media type.
+        """
         if any([self.button, self.thumbnail]):
             raise ValueError(_CANNOT_USE_BOTH_BUTTON_AND_IMAGES)
 
@@ -371,10 +689,27 @@ class Field:
 
     def set_separator(
         self,
+        *,
         add: bool,
         visible: bool = True,
         spacing: discord.SeparatorSpacing = discord.SeparatorSpacing.small,
     ) -> Self:
+        """Sets the separator for the field.
+
+        Parameters
+        ----------
+        add: :class:`bool`
+            Whether to add a separator. Set to `False` to remove the separator.
+        visible: :class:`bool`
+            Whether the separator is visible.
+        spacing: :class:`discord.SeparatorSpacing`
+            The spacing of the separator.
+
+        Returns
+        -------
+        :class:`Field`
+            The field instance.
+        """
         self.add_separator = add
         self.separator_visible = visible
         self.separator_spacing = spacing
@@ -382,6 +717,13 @@ class Field:
 
     @property
     def separator(self) -> discord.ui.Separator[Any] | None:
+        """The separator for the field.
+
+        Returns
+        -------
+        :class:`discord.ui.Separator`
+            The separator instance, or `None` if ``add_separator`` is `False`.
+        """
         if not self.add_separator:
             return None
         return discord.ui.Separator(
@@ -389,6 +731,13 @@ class Field:
         )
 
     def get_contents(self) -> list[discord.ui.TextDisplay[Any]]:
+        """The contents of the field as a list of :class:`discord.ui.TextDisplay`.
+
+        Returns
+        -------
+        list[discord.ui.TextDisplay]
+            A list containing the (prefixed) name and value as TextDisplay components.
+        """
         return [
             discord.ui.TextDisplay(f"### {self.name}"),
             discord.ui.TextDisplay(self.value),
@@ -398,9 +747,28 @@ class Field:
         self,
     ) -> list[
         discord.ui.TextDisplay[Any]
+        | discord.ui.MediaGallery[Any]
         | discord.ui.Separator[Any]
         | discord.ui.Section[Any]
     ]:
+        """Converts the field to a list of :class:`discord.ui` items.
+
+        Returns
+        -------
+        list[discord.ui.TextDisplay | discord.ui.Separator | discord.ui.Section]
+            The list of items representing the field.
+
+            If none of `button`, `thumbnail`, or `images` are set, this will return
+            a list containing the (prefixed) name and value as TextDisplay components.
+
+            If `button` or `thumbnail` is set, it will return a Section with the
+            (prefixed) name and value, and the button or thumbnail as an accessory.
+
+            If `images` is set, it will return the (prefixed) name and value as
+            TextDisplay components followed by a MediaGallery containing the images.
+
+            If `add_separator` is `True`, a Separator will be appended to the end of the list.
+        """
         items: list[Any] = []
         if not any([self.button, self.thumbnail]):
             items.extend(self.get_contents())
@@ -426,6 +794,48 @@ class Field:
 
 
 class ContainerEmbed:
+    """A class that mimics the layout of a :class:`discord.Embed` but uses
+    :class:`discord.ui.Container` and other supported UI components.
+
+    This is intended as a drop-in replacement for :class:`discord.Embed`,
+    providing more flexibility and supporting all features of :class:`discord.ui.Container`.
+
+    All parameters are optional and can be set at any time. If a parameter is not set,
+    it will simply not be included in the final container.
+
+    Example
+    -------
+
+    Parameters
+    ----------
+    title: :class:`str` | None
+        The title, prefixed with `## ` to mimic embed title style as a bold header.
+    url: :class:`str` | None
+        The URL for the title. If provided, the title will be a hyperlink.
+    description: :class:`str` | None
+        The description shown below the title.
+    color: :class:`discord.Color` | None
+        The color of the embed, used as the :attr:`.Container.accent_color`.
+    colour: :class:`discord.Color` | None
+        Alias for `color`.
+    timestamp: :class:`str` | :class:`datetime.datetime` | None
+        Timestamp shown in the footer. If a datetime, formatted as `DD/MM/YYYY HH:MM`.
+    footer: :class:`str` | :class:`AuthorFooter` | None
+        Footer text or :class:`AuthorFooter` instance.
+    author: :class:`str` | :class:`AuthorFooter` | None
+        Author text or :class:`AuthorFooter` instance.
+    thumbnail: str | Media | discord.MediaGalleryItem | discord.UnfurledMediaItem | discord.ui.Thumbnail[Any] | discord.Asset | discord.File | None
+        Thumbnail media for the embed.
+    image: str | Media | discord.MediaGalleryItem | discord.UnfurledMediaItem | discord.ui.Thumbnail[Any] | discord.Asset | discord.File | None
+        Main image media for the embed. Cannot be used with `images`.
+    images: list[str | Media | discord.MediaGalleryItem | discord.UnfurledMediaItem | discord.ui.Thumbnail[Any] | discord.Asset | discord.File] | None
+        List of images for a gallery. Cannot be used with `image`.
+    fields: list[Field] | None
+        List of fields to display in the embed.
+    client: discord.Client | commands.Bot | None
+        Discord client or bot instance for emoji/media handling.
+    """
+
     def __init__(
         self,
         *,
@@ -441,10 +851,10 @@ class ContainerEmbed:
         image: ValidMediaType | None = None,
         images: list[ValidMediaType] | None = None,
         fields: list[Field] | None = None,
-        client: discord.Client | commands.Bot | None = None,
+        icon_options: IconOptions = discord.utils.MISSING,
     ) -> None:
         super().__init__()
-        self.__client: discord.Client | commands.Bot | None = client
+        self.__icon_options = icon_options or IconOptions()
 
         if image and images:
             raise ValueError(_CANNOT_USE_BOTH_IMAGE_AND_IMAGES)
@@ -466,6 +876,15 @@ class ContainerEmbed:
             self.fields = fields
 
     async def to_container(self) -> discord.ui.Container[Any]:
+        """Constructs the container representation of the embed.
+
+        Also see :meth:`as_view`.
+
+        Returns
+        -------
+        :class:`discord.ui.Container`
+            The constructed container.
+        """
         container = discord.ui.Container[Any](
             accent_color=(
                 self.color
@@ -478,7 +897,7 @@ class ContainerEmbed:
         timestamp = self.__get_timestamp()
 
         if self.author:
-            container.add_item(await self.author.to_item(self.__client))
+            container.add_item(await self.author.to_item(self.__icon_options))
         if self.thumbnail:
             container.add_item(
                 self.thumbnail.to_item(title=title, description=self.description)
@@ -501,15 +920,57 @@ class ContainerEmbed:
 
         if self.footer:
             container.add_item(
-                await self.footer.to_item(self.__client, timestamp=timestamp)
+                await self.footer.to_item(self.__icon_options, timestamp=timestamp)
             )
         elif timestamp:
             container.add_item(discord.ui.TextDisplay(timestamp))
 
         return container
 
-    async def as_view(self) -> discord.ui.LayoutView:
-        view = discord.ui.LayoutView()
+    @overload
+    async def as_view(
+        self, cls: type[ViewT], *, timeout: float | int | None = ...
+    ) -> ViewT: ...
+
+    @overload
+    async def as_view(
+        self,
+    ) -> discord.ui.LayoutView: ...
+
+    async def as_view(
+        self,
+        cls: type[ViewT] = discord.utils.MISSING,
+        *,
+        timeout: float | int | None = discord.utils.MISSING,
+    ) -> ViewT | discord.ui.LayoutView:
+        """Constructs a :class:`discord.ui.LayoutView` containing the embed container.
+
+        Also see :meth:`to_container`.
+
+        Parameters
+        ----------
+        cls: Type[:class:`discord.ui.LayoutView`]
+            The view class to instantiate. Must be a subclass of :class:`discord.ui.LayoutView`.
+            If not provided, defaults to :class:`discord.ui.LayoutView`.
+
+        Returns
+        -------
+        :class:`discord.ui.LayoutView`
+            The constructed view containing the embed container.
+        """
+        if cls is not discord.utils.MISSING:
+            if not issubclass(cls, discord.ui.LayoutView):
+                raise TypeError("cls must be a subclass of discord.ui.LayoutView")
+
+            view_class = cls
+        else:
+            view_class = discord.ui.LayoutView
+
+        if timeout is not discord.utils.MISSING:
+            view = view_class(timeout=timeout)
+        else:
+            view = view_class()
+
         container = await self.to_container()
         view.add_item(container)
         return view
@@ -523,10 +984,10 @@ class ContainerEmbed:
         embed: discord.Embed,
         /,
         *,
-        client: discord.Client | commands.Bot | None = None,
+        icon_options: IconOptions = discord.utils.MISSING,
     ) -> Self:
         instance = cls(
-            client=client,
+            icon_options=icon_options,
             title=embed.title,
             description=embed.description,
             color=embed.color,
@@ -718,6 +1179,9 @@ class ContainerEmbed:
             self._fields = []
             return
 
+        if not isinstance(value, list):
+            raise TypeError("fields must be a list of Field instances.")
+
         if not all(isinstance(field, Field) for field in value):
             raise TypeError("All items in fields must be instances of Field.")
 
@@ -734,7 +1198,9 @@ class ContainerEmbed:
         media = url or media
 
         if media is discord.utils.MISSING:
-            raise ValueError("You must provide a media to set or None to remove it.")
+            raise ValueError(
+                "You must provide a media to set as image or None to remove it."
+            )
 
         if not media:
             self._image = None
@@ -760,6 +1226,40 @@ class ContainerEmbed:
         )
         return self
 
+    def remove_image(self, item: int | Media | str) -> Self:
+        """Removes an image from the images list by index, Media instance, or URL.
+
+        Parameters
+        ----------
+        item: int | Media | str
+            The index, Media instance, or URL of the image to remove.
+
+        Returns
+        -------
+        :class:`ContainerEmbed`
+            The embed instance.
+
+        Raises
+        ------
+        TypeError
+            If called when `image` is set instead of `images`.
+        """
+        if self.image:
+            raise TypeError(
+                "Cannot remove an image when 'image' is set; use set_image(None) instead."
+            )
+
+        if isinstance(item, int):
+            if 0 <= item < len(self._images):
+                del self._images[item]
+            return self
+
+        for i, image in enumerate(self._images):
+            if image == item:
+                del self._images[i]
+                break
+        return self
+
     def set_thumbnail(
         self,
         media: ValidMediaType | None = discord.utils.MISSING,
@@ -770,7 +1270,10 @@ class ContainerEmbed:
     ) -> Self:
         media = url or media
         if media is discord.utils.MISSING:
-            raise ValueError("You must provide a media to set or None to remove it.")
+            raise ValueError(
+                "You must provide a media to set as thumbnail or None to remove it."
+            )
+
         if not media:
             self._thumbnail = None
             return self
@@ -786,6 +1289,11 @@ class ContainerEmbed:
         # compat with discord.Embed
         icon_url: ValidMediaType | None = discord.utils.MISSING,
     ) -> Self:
+        if text is discord.utils.MISSING:
+            raise ValueError(
+                "You must provide text for the footer or None to remove the it."
+            )
+
         icon = icon_url or icon
         if not text:
             self._footer = None
@@ -806,6 +1314,11 @@ class ContainerEmbed:
         text = name or text
         icon = icon_url or icon
 
+        if text is discord.utils.MISSING:
+            raise ValueError(
+                "You must provide text for the author or None to remove it."
+            )
+
         if not text:
             self._author = None
             return self
@@ -822,78 +1335,6 @@ class ContainerEmbed:
     def clear_fields(self) -> Self:
         self._fields.clear()
         return self
-
-    @overload
-    def add_field(
-        self,
-        *,
-        name: str,
-        value: str,
-        add_separator: Literal[True] = ...,
-        separator_visible: bool = ...,
-        separator_spacing: discord.SeparatorSpacing = ...,
-        button: discord.ui.Button[Any] | None = ...,
-        thumbnail: ValidMediaType | None = ...,
-        images: list[ValidMediaType] | None = ...,
-        inline: bool = ...,
-    ) -> Self: ...
-
-    @overload
-    def add_field(
-        self,
-        *,
-        name: str,
-        value: str,
-        add_separator: Literal[False] = ...,
-        button: discord.ui.Button[Any] | None = ...,
-        thumbnail: ValidMediaType | None = ...,
-        inline: bool = ...,
-    ) -> Self: ...
-
-    @overload
-    def add_field(
-        self,
-        *,
-        name: str,
-        value: str,
-        add_separator: Literal[False] = ...,
-        images: list[ValidMediaType] | None = ...,
-        inline: bool = ...,
-    ) -> Self: ...
-
-    @overload
-    def add_field(
-        self,
-        *,
-        name: str,
-        value: str,
-        add_separator: Literal[True] = ...,
-        separator_visible: bool = ...,
-        separator_spacing: discord.SeparatorSpacing = ...,
-        images: list[ValidMediaType] | None = ...,
-        inline: bool = ...,
-    ) -> Self: ...
-
-    @overload
-    def add_field(
-        self,
-        *,
-        name: str,
-        value: str,
-        images: list[ValidMediaType] | None = ...,
-        inline: bool = ...,
-    ) -> Self: ...
-
-    @overload
-    def add_field(
-        self,
-        *,
-        name: str,
-        value: str,
-        button: discord.ui.Button[Any] | None = ...,
-        thumbnail: ValidMediaType | None = ...,
-        inline: bool = ...,
-    ) -> Self: ...
 
     def add_field(
         self,
@@ -944,8 +1385,7 @@ class ContainerEmbed:
             button=button,
             thumbnail=thumbnail,
             images=images,
-            inline=inline,
-        )  # pyright: ignore[reportCallIssue]
+        )
 
         try:
             self._fields.insert(index, field)
@@ -974,31 +1414,21 @@ class ContainerEmbed:
         button: discord.ui.Button[Any] | None = discord.utils.MISSING,
         thumbnail: ValidMediaType | None = discord.utils.MISSING,
         images: list[ValidMediaType] | None = discord.utils.MISSING,
-        inline: bool = False,
+        inline: bool = discord.utils.MISSING,
     ) -> Self:
         try:
             field = self._fields[index]
         except (TypeError, IndexError, AttributeError):
             raise IndexError("field index out of range")
 
-        kwargs: dict[str, Any] = {}
-
-        if name is not discord.utils.MISSING:
-            kwargs["name"] = name
-        if value is not discord.utils.MISSING:
-            kwargs["value"] = value
-        if add_separator is not discord.utils.MISSING:
-            kwargs["add_separator"] = add_separator
-        if separator_visible is not discord.utils.MISSING:
-            kwargs["separator_visible"] = separator_visible
-        if separator_spacing is not discord.utils.MISSING:
-            kwargs["separator_spacing"] = separator_spacing
-        if button is not discord.utils.MISSING:
-            kwargs["button"] = button
-        if thumbnail is not discord.utils.MISSING:
-            kwargs["thumbnail"] = thumbnail
-        if images is not discord.utils.MISSING:
-            kwargs["images"] = images
-
-        field.edit(**kwargs)
+        field.edit(
+            name=name,
+            value=value,
+            add_separator=add_separator,
+            separator_visible=separator_visible,
+            separator_spacing=separator_spacing,
+            button=button,
+            thumbnail=thumbnail,
+            images=images,
+        )
         return self
